@@ -1,0 +1,51 @@
+{
+  "name": "round-timer",
+  "author": "rmt/src",
+  "version": "0.1.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "pebble": {
+    "displayName": "Round Timer",
+    "uuid": "99a2130b-e6e1-4c19-b493-606412e6a4cc",
+    "sdkVersion": "3",
+    "enableMultiJS": false,
+    "targetPlatforms": [
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": false
+    },
+    "resources": {
+      "media": [
+        {
+          "file": "images/icon_color.png",
+          "type": "bitmap",
+          "name": "MENU_ICON",
+          "menuIcon": true
+        },
+        {
+          "file": "images/action_bar_icon_edit.png",
+          "type": "bitmap",
+          "name": "ACTION_ICON_EDIT"
+        },
+        {
+          "file": "images/action_bar_icon_play.png",
+          "type": "bitmap",
+          "name": "ACTION_ICON_PLAY"
+        },
+        {
+          "file": "images/action_bar_icon_pause.png",
+          "type": "bitmap",
+          "name": "ACTION_ICON_PAUSE"
+        },
+        {
+          "file": "images/action_bar_icon_delete.png",
+          "type": "bitmap",
+          "name": "ACTION_ICON_DELETE"
+        }
+      ]
+    }
+  }
+}
