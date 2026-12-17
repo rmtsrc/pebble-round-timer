@@ -25,6 +25,8 @@
 #define ALARM_VIBRATION_MS 20000
 #define DELETE_CONFIRM_MS 3000
 #define MIN_TIMER_MS 1000
+#define BUTTON_HOLD_REPEAT_MS 100
+#define REPEATING_CLICK_THRESHOLD 10
 
 // Vibration sequence
 static const uint32_t vibe_sequence[] = {150, 200, 300};
@@ -38,6 +40,8 @@ static struct {
   Window *window;                     //< The base window for the application
   Layer *layer;                       //< The base layer on which everything will be drawn
   Screen screen;                      //< The screen currently being displayed
+  Screen updown_repeat_screen;        //< The screen where the current up/down press started
+  bool updown_repeat_allowed;         //< Whether held up/down repeats should keep acting
   AppTimer *app_timer;                //< The AppTimer to keep the screen refreshing
   AppTimer *delete_confirm_timer;     //< Timer that clears the delete confirmation
   EditField edit_field;               //< The time field currently being entered
@@ -233,7 +237,7 @@ static void prv_load_edit_values(CountdownTimer *timer) {
   main_data.edit_value[EditFieldMin] = min > 59 ? 59 : min;
   main_data.edit_value[EditFieldSec] = sec > 59 ? 59 : sec;
   main_data.pending_digit = -1;
-  main_data.edit_field = EditFieldHr;
+  main_data.edit_field = EditFieldMin;
 }
 
 // Open the edit screen for a new timer or an existing timer
@@ -480,6 +484,31 @@ static void prv_commit_edit(void) {
   prv_refresh();
 }
 
+// Commit a pending single digit into the active field
+static void prv_commit_pending_digit(void) {
+  if (main_data.pending_digit >= 0) {
+    main_data.edit_value[main_data.edit_field] = (uint8_t)main_data.pending_digit;
+    main_data.pending_digit = -1;
+  }
+}
+
+// Focus a time field tapped by the user
+static void prv_focus_edit_field(EditField field) {
+  if (field >= EditFieldCount || field == main_data.edit_field) {
+    return;
+  }
+  prv_commit_pending_digit();
+  main_data.edit_field = field;
+  prv_refresh();
+}
+
+// Start the timer from the START button, regardless of the focused field
+static void prv_start_edit(void) {
+  prv_commit_pending_digit();
+  prv_commit_edit();
+  prv_refresh();
+}
+
 // Move to the next field, or commit the time after the seconds field
 static void prv_advance_field(void) {
   if (main_data.edit_field < EditFieldSec) {
@@ -493,10 +522,7 @@ static void prv_advance_field(void) {
 
 // Commit the field currently being edited and advance
 static void prv_commit_field(void) {
-  if (main_data.pending_digit >= 0) {
-    main_data.edit_value[main_data.edit_field] = main_data.pending_digit;
-    main_data.pending_digit = -1;
-  }
+  prv_commit_pending_digit();
   prv_advance_field();
 }
 
@@ -521,7 +547,7 @@ static void prv_digit_tap(uint8_t digit) {
 }
 
 // Increment or decrement the field currently being edited
-static void prv_adjust_edit_field(int8_t delta) {
+static void prv_adjust_edit_field(int8_t delta, int8_t steps) {
   uint8_t max = prv_field_max(main_data.edit_field);
   int16_t value;
   if (main_data.pending_digit >= 0) {
@@ -530,14 +556,22 @@ static void prv_adjust_edit_field(int8_t delta) {
   } else {
     value = main_data.edit_value[main_data.edit_field];
   }
-  value += delta;
+  int16_t range = max + 1;
+  value = (value + (int16_t)delta * steps) % range;
   if (value < 0) {
-    value = max;
-  } else if (value > max) {
-    value = 0;
+    value += range;
   }
   main_data.edit_value[main_data.edit_field] = (uint8_t)value;
   prv_refresh();
+}
+
+// Get the number of steps for a click, accelerating while the button is held
+static int8_t prv_click_steps(ClickRecognizerRef recognizer) {
+  if (click_recognizer_is_repeating(recognizer) &&
+      click_number_of_clicks_counted(recognizer) > REPEATING_CLICK_THRESHOLD) {
+    return 2;
+  }
+  return 1;
 }
 
 // Handle a tap on the screen
@@ -571,8 +605,16 @@ static void prv_handle_tap(GPoint point) {
   case ScreenEdit:
     if (hit >= 0) {
       prv_digit_tap((uint8_t)hit);
-    } else if (hit == DRAWING_HIT_NEXT || hit == DRAWING_HIT_START) {
+    } else if (hit == DRAWING_HIT_START) {
+      prv_start_edit();
+    } else if (hit == DRAWING_HIT_NEXT) {
       prv_commit_field();
+    } else if (hit == DRAWING_HIT_FIELD_HR) {
+      prv_focus_edit_field(EditFieldHr);
+    } else if (hit == DRAWING_HIT_FIELD_MIN) {
+      prv_focus_edit_field(EditFieldMin);
+    } else if (hit == DRAWING_HIT_FIELD_SEC) {
+      prv_focus_edit_field(EditFieldSec);
     }
     break;
   }
@@ -723,7 +765,7 @@ static void prv_select_long_click_handler(ClickRecognizerRef recognizer, void *c
   }
   if (main_data.screen == ScreenEdit) {
     memset(main_data.edit_value, 0, sizeof(main_data.edit_value));
-    main_data.edit_field = EditFieldHr;
+    main_data.edit_field = EditFieldMin;
     main_data.pending_digit = -1;
     prv_refresh();
   } else if (main_data.screen == ScreenDetail) {
@@ -731,15 +773,30 @@ static void prv_select_long_click_handler(ClickRecognizerRef recognizer, void *c
   }
 }
 
+// Check whether a held up/down repeat should act on the current screen
+static bool prv_updown_repeat_ok(ClickRecognizerRef recognizer) {
+  if (click_recognizer_is_repeating(recognizer)) {
+    return main_data.updown_repeat_allowed && main_data.updown_repeat_screen == main_data.screen;
+  }
+  main_data.updown_repeat_screen = main_data.screen;
+  main_data.updown_repeat_allowed = false;
+  return true;
+}
+
 // Up click handler
 static void prv_up_click_handler(ClickRecognizerRef recognizer, void *ctx) {
+  if (!prv_updown_repeat_ok(recognizer)) {
+    return;
+  }
   if (prv_stop_alarm()) {
     return;
   }
   if (main_data.screen == ScreenEdit) {
-    prv_adjust_edit_field(1);
+    main_data.updown_repeat_allowed = true;
+    prv_adjust_edit_field(1, prv_click_steps(recognizer));
   } else if (main_data.screen == ScreenList) {
-    prv_list_move(-1);
+    main_data.updown_repeat_allowed = true;
+    prv_list_move(-prv_click_steps(recognizer));
   } else if (main_data.screen == ScreenDetail) {
     prv_open_edit(main_data.detail_timer, ScreenDetail);
   }
@@ -747,13 +804,18 @@ static void prv_up_click_handler(ClickRecognizerRef recognizer, void *ctx) {
 
 // Down click handler
 static void prv_down_click_handler(ClickRecognizerRef recognizer, void *ctx) {
+  if (!prv_updown_repeat_ok(recognizer)) {
+    return;
+  }
   if (prv_stop_alarm()) {
     return;
   }
   if (main_data.screen == ScreenEdit) {
-    prv_adjust_edit_field(-1);
+    main_data.updown_repeat_allowed = true;
+    prv_adjust_edit_field(-1, prv_click_steps(recognizer));
   } else if (main_data.screen == ScreenList) {
-    prv_list_move(1);
+    main_data.updown_repeat_allowed = true;
+    prv_list_move(prv_click_steps(recognizer));
   } else if (main_data.screen == ScreenDetail) {
     prv_delete_pressed();
   }
@@ -765,8 +827,10 @@ static void prv_click_config_provider(void *ctx) {
   window_single_click_subscribe(BUTTON_ID_SELECT, prv_select_click_handler);
   window_long_click_subscribe(BUTTON_ID_SELECT, BUTTON_HOLD_RESET_MS, prv_select_long_click_handler,
                               NULL);
-  window_single_click_subscribe(BUTTON_ID_UP, prv_up_click_handler);
-  window_single_click_subscribe(BUTTON_ID_DOWN, prv_down_click_handler);
+  window_single_repeating_click_subscribe(BUTTON_ID_UP, BUTTON_HOLD_REPEAT_MS,
+                                          prv_up_click_handler);
+  window_single_repeating_click_subscribe(BUTTON_ID_DOWN, BUTTON_HOLD_REPEAT_MS,
+                                          prv_down_click_handler);
 }
 
 // TickTimerService callback
@@ -853,12 +917,14 @@ static void prv_initialize(void) {
                               TIMER_LIST_PERSIST_KEY);
   }
   main_data.screen = ScreenList;
+  main_data.updown_repeat_screen = ScreenList;
+  main_data.updown_repeat_allowed = false;
   main_data.edit_timer = NULL;
   main_data.detail_timer = NULL;
   main_data.edit_return_screen = ScreenList;
   main_data.list_selected = main_data.timer_count > 0 ? 1 : 0;
   main_data.pending_digit = -1;
-  main_data.edit_field = EditFieldHr;
+  main_data.edit_field = EditFieldMin;
   main_data.alarm_active = false;
   main_data.delete_confirm = false;
   memset(main_data.edit_value, 0, sizeof(main_data.edit_value));
