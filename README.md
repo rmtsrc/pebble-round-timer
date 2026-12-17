@@ -29,21 +29,23 @@ The app opens on the timer list when there are timers, or straight into the dial
 ### Setting a time
 
 The dial contains the digits `0` through `9` arranged clockwise, with `0` at the top. Time is entered
-one field at a time: **hours**, then **minutes**, then **seconds**.
+one field at a time, starting with **minutes**, then **seconds**. Use **Back** to reach **hours**.
 
 - **Tap a digit** to start a two digit value for the current field. The second digit commits the value
   and selects the next field automatically.
 - **Tap `0` on an empty field** to skip that field and move on.
 - **Tap `0` after a single digit** to complete the value and advance, so `1` then `0` enters `10`.
-- **Tap the time, `NEXT`, or press Select** to commit a single digit and move on.
-- The **`START`** button on the seconds field creates and starts the timer.
+- **Press Select** (or tap the center above the button) to commit a single digit and move from
+  minutes to seconds. Press it again on seconds to start the timer.
+- **Tap the `START` button** at any time to create and start the timer.
+- **Tap the hours, minutes, or seconds value** to focus that field.
 - Completing the seconds field starts the timer automatically and opens its detail screen.
 - Setting a duration that matches a stopped or paused timer replaces that timer with the new one.
   Running timers are left alone.
-- **Up / Down** adjust the active field by one. Minutes and seconds wrap from `59` to `0` and back;
-  hours wrap from `99` to `0`.
-- **Back** steps from seconds back to minutes, then hours. Pressing Back again on hours closes the
-  editor and returns to the previous screen.
+- **Up / Down** adjust the active field by one. Holding either button scrolls quickly and speeds up
+  after a moment. Minutes and seconds wrap from `59` to `0` and back; hours wrap from `99` to `0`.
+- **Back** steps from seconds back to minutes. On minutes it steps back to hours; pressing Back
+  again on hours closes the editor and returns to the previous screen.
 
 A zero duration is ignored; enter at least one second.
 

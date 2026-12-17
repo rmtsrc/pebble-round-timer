@@ -27,6 +27,8 @@
 #define TIME_SLOT_GAP 6
 #define FIELD_PILL_PADDING_X 5
 #define FIELD_PILL_PADDING_Y 5
+#define FIELD_HIT_PADDING_X 4
+#define FIELD_HIT_PADDING_Y 6
 #define PENDING_CARET_WIDTH 3
 #define PENDING_CARET_HEIGHT 16
 #define PENDING_CARET_GAP 2
@@ -384,13 +386,25 @@ static void prv_draw_edit_time(GContext *ctx) {
   }
 }
 
+// Get the bounds of an edit field slot
+static GRect prv_edit_field_rect(EditField field) {
+  GSize slot_size = prv_text_size("00", drawing_data.field_font);
+  GSize colon_size = prv_text_size(":", drawing_data.field_font);
+  int16_t total_width = slot_size.w * EditFieldCount + colon_size.w * (EditFieldCount - 1) +
+                        TIME_SLOT_GAP * 2 * (EditFieldCount - 1);
+  int16_t x = (SCREEN_CENTER - total_width / 2);
+  for (uint8_t ii = 0; ii < field; ii++) {
+    x += slot_size.w + TIME_SLOT_GAP + colon_size.w + TIME_SLOT_GAP;
+  }
+  return GRect(x, TIME_CENTER_Y - slot_size.h / 2, slot_size.w, slot_size.h);
+}
+
 // Draw the edit action button
 static void prv_draw_action_button(GContext *ctx) {
   GRect button = prv_button_bounds();
   graphics_context_set_fill_color(ctx, drawing_data.accent_color);
   graphics_fill_rect(ctx, button, BUTTON_HEIGHT / 2, GCornersAll);
-  const char *label = (main_get_edit_field() == EditFieldSec) ? "START" : "NEXT";
-  prv_draw_centered_text(ctx, label, drawing_data.button_font, button.origin.y + button.size.h / 2,
+  prv_draw_centered_text(ctx, "START", drawing_data.button_font, button.origin.y + button.size.h / 2,
                          GColorBlack);
 }
 
@@ -658,6 +672,26 @@ int8_t drawing_hit_test(GPoint point) {
     GRect button = prv_button_bounds();
     if (grect_contains_point(&button, &point)) {
       return DRAWING_HIT_START;
+    }
+    // tapping a time field moves focus to it
+    for (uint8_t ii = 0; ii < EditFieldCount; ii++) {
+      GRect field = prv_edit_field_rect((EditField)ii);
+      field.origin.x -= FIELD_HIT_PADDING_X;
+      field.origin.y -= FIELD_HIT_PADDING_Y;
+      field.size.w += FIELD_HIT_PADDING_X * 2;
+      field.size.h += FIELD_HIT_PADDING_Y * 2;
+      if (grect_contains_point(&field, &point)) {
+        switch ((EditField)ii) {
+        case EditFieldHr:
+          return DRAWING_HIT_FIELD_HR;
+        case EditFieldMin:
+          return DRAWING_HIT_FIELD_MIN;
+        case EditFieldSec:
+          return DRAWING_HIT_FIELD_SEC;
+        default:
+          break;
+        }
+      }
     }
     // the center region advances to the next field
     if (distance_squared <= (DIAL_HIT_INNER_RADIUS * DIAL_HIT_INNER_RADIUS)) {

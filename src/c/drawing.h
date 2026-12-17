@@ -30,6 +30,12 @@
 #define DRAWING_HIT_LIST_CURRENT -8
 //! Returned when the next preview row was hit on the list screen
 #define DRAWING_HIT_LIST_NEXT -9
+//! Returned when the hours field was hit while editing
+#define DRAWING_HIT_FIELD_HR -11
+//! Returned when the minutes field was hit while editing
+#define DRAWING_HIT_FIELD_MIN -12
+//! Returned when the seconds field was hit while editing
+#define DRAWING_HIT_FIELD_SEC -13
 
 //! Test which touch target is at a screen point
 //! @param point The point of the screen that was tapped
