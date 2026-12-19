@@ -52,6 +52,7 @@ static struct {
   CountdownTimer *detail_timer;       //< The timer shown in the detail screen
   CountdownTimer *timers[TIMER_MAX];  //< All timers
   uint8_t timer_count;                //< The number of timers
+  bool timers_dirty;                  //< Whether timers differ from persisted data
   uint8_t list_selected;              //< The selected list item, 0 is the add item
   bool alarm_active;                  //< Whether a timer is currently sounding
   int64_t alarm_start_ms;             //< The time the current alarm started
@@ -75,6 +76,7 @@ static void prv_app_timer_callback(void *data);
 static void prv_click_config_provider(void *ctx);
 static void prv_sync_action_bar(void);
 static void prv_refresh(void);
+static void prv_tick_refresh(void);
 static void prv_dedupe_timer_list(void);
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -89,8 +91,10 @@ static void prv_sync_action_bar(void) {
   Layer *layer = action_bar_layer_get_layer(main_data.action_bar);
   bool detail = main_data.screen == ScreenDetail && main_data.detail_timer != NULL;
   if (!detail) {
-    layer_set_hidden(layer, true);
-    main_data.action_bar_visible = false;
+    if (main_data.action_bar_visible) {
+      layer_set_hidden(layer, true);
+      main_data.action_bar_visible = false;
+    }
     return;
   }
 
@@ -105,14 +109,22 @@ static void prv_sync_action_bar(void) {
     action_bar_layer_set_icon(main_data.action_bar, BUTTON_ID_SELECT, middle);
     main_data.action_bar_middle_icon = middle;
   }
-  layer_set_hidden(layer, false);
-  main_data.action_bar_visible = true;
+  if (!was_visible) {
+    layer_set_hidden(layer, false);
+    main_data.action_bar_visible = true;
+  }
 }
 
 // Sync the action bar and redraw the main layer
 static void prv_refresh(void) {
   prv_sync_action_bar();
   drawing_update();
+}
+
+// Sync the action bar and redraw only the parts that change on a countdown tick
+static void prv_tick_refresh(void) {
+  prv_sync_action_bar();
+  drawing_update_tick();
 }
 
 // Add one app glance slice
@@ -167,6 +179,23 @@ static bool prv_any_running(void) {
   return false;
 }
 
+// Check whether a visible list row belongs to a running timer
+static bool prv_list_visible_running(void) {
+  uint8_t selected = main_data.list_selected;
+  uint8_t count = main_data.timer_count;
+  if (selected >= 2 && !countdown_timer_get_paused(main_data.timers[selected - 2])) {
+    return true;
+  }
+  if (selected > 0 && selected <= count &&
+      !countdown_timer_get_paused(main_data.timers[selected - 1])) {
+    return true;
+  }
+  if (selected < count && !countdown_timer_get_paused(main_data.timers[selected])) {
+    return true;
+  }
+  return false;
+}
+
 // Cancel the refresh timer
 static void prv_cancel_app_timer(void) {
   if (main_data.app_timer) {
@@ -189,6 +218,7 @@ static void prv_ensure_app_timer(void) {
 // Save the timer list to persistent storage
 static void prv_save_timers(void) {
   countdown_timer_list_save(main_data.timers, main_data.timer_count, TIMER_LIST_PERSIST_KEY);
+  main_data.timers_dirty = false;
 }
 
 // Stop a sounding alarm
@@ -257,6 +287,7 @@ static void prv_open_detail(CountdownTimer *timer) {
   }
   main_data.detail_timer = timer;
   countdown_timer_mark_viewed(timer);
+  main_data.timers_dirty = true;
   int16_t index = prv_timer_index(timer);
   if (index >= 0) {
     main_data.list_selected = index + 1;
@@ -381,6 +412,7 @@ static void prv_list_activate(void) {
 
 // Remove one timer from the list, clearing any pointers to it
 static void prv_remove_timer_at(uint8_t index) {
+  main_data.timers_dirty = true;
   CountdownTimer *timer = main_data.timers[index];
   if (timer == main_data.detail_timer) {
     if (main_data.alarm_active) {
@@ -846,22 +878,27 @@ static void prv_tick_timer_service_callback(struct tm *tick_time, TimeUnits unit
 static void prv_app_timer_callback(void *data) {
   main_data.app_timer = NULL;
   bool need_refresh = false;
+  bool full_refresh = false;
+  int64_t now_ms = countdown_timer_get_epoch_ms();
 
   // check for timers that just ended
-  CountdownTimer *expired = countdown_timer_check_ended(main_data.timers, main_data.timer_count);
+  CountdownTimer *expired =
+      countdown_timer_check_ended_at(main_data.timers, main_data.timer_count, now_ms);
   if (expired) {
     prv_start_alarm(expired);
     prv_save_timers();
     need_refresh = true;
+    full_refresh = true;
   }
 
   // continue the alarm vibration for a fixed amount of time
   if (main_data.alarm_active) {
-    int64_t elapsed = countdown_timer_get_epoch_ms() - main_data.alarm_start_ms;
+    int64_t elapsed = now_ms - main_data.alarm_start_ms;
     if (elapsed >= ALARM_VIBRATION_MS) {
       main_data.alarm_active = false;
       vibes_cancel();
       need_refresh = true;
+      full_refresh = true;
     } else if (elapsed >= REFRESH_DELAY_MS / 2) {
       vibes_enqueue_custom_pattern(vibe_pattern);
     }
@@ -870,13 +907,17 @@ static void prv_app_timer_callback(void *data) {
   // only redraw when the visible screen actually contains a changing countdown
   if (!need_refresh) {
     if (main_data.screen == ScreenList) {
-      need_refresh = prv_any_running();
+      need_refresh = prv_list_visible_running();
     } else if (main_data.screen == ScreenDetail && main_data.detail_timer) {
       need_refresh = !countdown_timer_get_paused(main_data.detail_timer);
     }
   }
   if (need_refresh) {
-    prv_refresh();
+    if (full_refresh) {
+      prv_refresh();
+    } else {
+      prv_tick_refresh();
+    }
   }
 
   // schedule the next update on the next whole-second boundary
@@ -891,7 +932,7 @@ static void prv_app_timer_callback(void *data) {
         next = countdown_timer_list_get_closest_timer(main_data.timers, main_data.timer_count);
       }
       if (next) {
-        int64_t remaining = countdown_timer_get_current_time(next);
+        int64_t remaining = countdown_timer_get_current_time_at(next, now_ms);
         uint32_t sub_second = (uint32_t)(remaining % MSEC_IN_SEC);
         delay = (sub_second == 0) ? REFRESH_DELAY_MS : sub_second;
         delay += REFRESH_ALIGNMENT_MS;
@@ -912,6 +953,7 @@ static void prv_initialize(void) {
 
   // load the timers
   main_data.timer_count = 0;
+  main_data.timers_dirty = false;
   if (persist_exists(TIMER_LIST_PERSIST_KEY)) {
     countdown_timer_list_load(main_data.timers, TIMER_MAX, &main_data.timer_count,
                               TIMER_LIST_PERSIST_KEY);
@@ -932,7 +974,7 @@ static void prv_initialize(void) {
   // initialize window
   main_data.window = window_create();
   ASSERT(main_data.window);
-  window_set_background_color(main_data.window, GColorBlack);
+  window_set_background_color(main_data.window, GColorClear);
   // take over the touch screen instead of letting it drive button navigation
   app_touch_navigation_enable(false);
   window_set_touch_bridge_disabled(main_data.window, true);
@@ -998,8 +1040,10 @@ static void prv_terminate(void) {
     app_timer_cancel(main_data.delete_confirm_timer);
   }
 
-  // persist the timer list
-  prv_save_timers();
+  // persist the timer list only if something changed since the last save
+  if (main_data.timers_dirty) {
+    prv_save_timers();
+  }
 
   // update the launcher subtitle with the last viewed timer
   app_glance_reload(prv_update_app_glance, NULL);

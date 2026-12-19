@@ -12,6 +12,7 @@
 #include "main.h"
 #include "utility.h"
 #include <pebble.h>
+#include <string.h>
 
 // Screen geometry
 #define SCREEN_CENTER 130
@@ -62,6 +63,59 @@
 #define DETAIL_FOOTER_Y 182
 #define DETAIL_HINT_Y 202
 #define DETAIL_TIME_MAX_WIDTH 178
+
+// Cached text measurements
+#define TEXT_SIZE_CACHE_SIZE 16
+#define TEXT_SIZE_CACHE_MAX_LEN 24
+typedef struct {
+  GFont font;
+  GSize size;
+  bool valid;
+  char text[TEXT_SIZE_CACHE_MAX_LEN];
+} TextSizeCacheEntry;
+static TextSizeCacheEntry prv_text_size_cache[TEXT_SIZE_CACHE_SIZE];
+
+// Cached formatted clock times
+#define CLOCK_CACHE_SIZE 4
+typedef struct {
+  time_t when;
+  bool is_24h;
+  bool valid;
+  char text[8];
+} ClockCacheEntry;
+static ClockCacheEntry prv_clock_cache[CLOCK_CACHE_SIZE];
+static uint8_t prv_clock_cache_next;
+
+// Reusable play triangle path
+static GPoint prv_play_points[3] = {{-5, -8}, {-5, 8}, {9, 0}};
+static GPathInfo prv_play_path_info = {.num_points = 3, .points = prv_play_points};
+static GPath *prv_play_path;
+
+// Rendering mode requested for the next layer update
+typedef enum { PrvPendingFull, PrvPendingTick, PrvPendingNone } PrvPendingMode;
+static PrvPendingMode prv_pending_mode = PrvPendingFull;
+
+// State from the last full detail render, used to patch changing pixels on ticks
+static struct {
+  bool tracked;
+  CountdownTimer *timer;
+  int64_t duration;
+  bool delete_confirm;
+  int32_t ring_angle;
+  char countdown[24];
+  GFont countdown_font;
+  GRect countdown_rect;
+  char clock[16];
+  GRect clock_rect;
+  char footer_time[16];
+} prv_detail_state;
+
+// State from the last full list render
+static struct {
+  bool tracked;
+  uint8_t selected;
+  uint8_t count;
+} prv_list_state;
 
 // Drawing data
 static struct {
@@ -136,8 +190,26 @@ static GRect prv_list_next_rect(void) {
 
 // Measure a string with a font
 static GSize prv_text_size(const char *text, GFont font) {
-  return graphics_text_layout_get_content_size(text, font, GRect(0, 0, 240, 60),
-                                               GTextOverflowModeFill, GTextAlignmentLeft);
+  size_t length = strlen(text);
+  if (length >= TEXT_SIZE_CACHE_MAX_LEN) {
+    return graphics_text_layout_get_content_size(text, font, GRect(0, 0, 240, 60),
+                                                 GTextOverflowModeFill, GTextAlignmentLeft);
+  }
+  uint32_t hash = (uint32_t)(uintptr_t)font;
+  for (const char *ch = text; *ch; ch++) {
+    hash = hash * 33u + (uint8_t)*ch;
+  }
+  TextSizeCacheEntry *entry = &prv_text_size_cache[hash & (TEXT_SIZE_CACHE_SIZE - 1)];
+  if (entry->valid && entry->font == font && strcmp(entry->text, text) == 0) {
+    return entry->size;
+  }
+  GSize size = graphics_text_layout_get_content_size(text, font, GRect(0, 0, 240, 60),
+                                                     GTextOverflowModeFill, GTextAlignmentLeft);
+  entry->font = font;
+  entry->size = size;
+  entry->valid = true;
+  memcpy(entry->text, text, length + 1);
+  return size;
 }
 
 // Get the vertical offset that centers a font's visible glyphs inside its layout box
@@ -209,13 +281,18 @@ static void prv_draw_rect_text(GContext *ctx, const char *text, GFont font, GRec
   graphics_draw_text(ctx, text, font, box, GTextOverflowModeFill, GTextAlignmentCenter, NULL);
 }
 
+// Get the layout box for text centered in the detail area
+static GRect prv_detail_text_rect(const char *text, GFont font, int16_t center_y) {
+  GSize size = prv_text_size(text, font);
+  int16_t box_width = size.w + 4;
+  return GRect((DETAIL_CENTER_X - box_width / 2),
+               (center_y - size.h / 2 + prv_text_y_offset(font)), box_width, size.h);
+}
+
 // Draw text centered in the detail area, leaving room for the right side action bar
 static void prv_draw_detail_text(GContext *ctx, const char *text, GFont font, int16_t center_y,
                                  GColor color) {
-  GSize size = prv_text_size(text, font);
-  int16_t box_width = size.w + 4;
-  GRect box = GRect((DETAIL_CENTER_X - box_width / 2),
-                    (center_y - size.h / 2 + prv_text_y_offset(font)), box_width, size.h);
+  GRect box = prv_detail_text_rect(text, font, center_y);
   graphics_context_set_text_color(ctx, color);
   graphics_draw_text(ctx, text, font, box, GTextOverflowModeFill, GTextAlignmentCenter, NULL);
 }
@@ -230,16 +307,46 @@ static bool prv_timer_done(CountdownTimer *timer) {
          (countdown_timer_get_paused(timer) && countdown_timer_get_current_time(timer) == 0);
 }
 
+// Write a decimal number, padding to at least min_digits
+static char *prv_write_uint(char *out, uint16_t value, uint8_t min_digits) {
+  char digits[5];
+  uint8_t count = 0;
+  do {
+    digits[count++] = '0' + value % 10;
+    value /= 10;
+  } while (value);
+  while (count < min_digits) {
+    digits[count++] = '0';
+  }
+  while (count) {
+    *out++ = digits[--count];
+  }
+  return out;
+}
+
 // Format a duration in milliseconds
 static void prv_format_value(char *buff, size_t buff_size, int64_t value) {
+  if (buff_size < 12) {
+    if (buff_size) {
+      buff[0] = '\0';
+    }
+    return;
+  }
   uint16_t hr = value / MSEC_IN_HR;
   uint16_t min = value % MSEC_IN_HR / MSEC_IN_MIN;
   uint16_t sec = value % MSEC_IN_MIN / MSEC_IN_SEC;
+  char *out = buff;
   if (hr) {
-    snprintf(buff, buff_size, "%d:%02d:%02d", hr, min, sec);
+    out = prv_write_uint(out, hr, 1);
+    *out++ = ':';
+    out = prv_write_uint(out, min, 2);
+    *out++ = ':';
   } else {
-    snprintf(buff, buff_size, "%d:%02d", min, sec);
+    out = prv_write_uint(out, min, 1);
+    *out++ = ':';
   }
+  out = prv_write_uint(out, sec, 2);
+  *out = '\0';
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -271,8 +378,21 @@ static void prv_draw_edit_ring(GContext *ctx) {
   }
 }
 
+// Get the accent arc angle for a detail timer
+static int32_t prv_detail_ring_angle(CountdownTimer *timer, bool done, int64_t remaining) {
+  int64_t duration = countdown_timer_get_duration(timer);
+  int64_t value = done ? 0 : remaining;
+  int32_t angle = duration > 0 ? (int32_t)(TRIG_MAX_ANGLE * value / duration) : 0;
+  if (angle < 0) {
+    angle = 0;
+  } else if (angle > TRIG_MAX_ANGLE) {
+    angle = TRIG_MAX_ANGLE;
+  }
+  return angle;
+}
+
 // Draw the detail progress ring
-static void prv_draw_detail_ring(GContext *ctx) {
+static void prv_draw_detail_ring(GContext *ctx, bool done, int64_t remaining) {
   prv_draw_ring(ctx, 0, TRIG_MAX_ANGLE, RING_THICKNESS, drawing_data.track_color);
   CountdownTimer *timer = main_get_detail_timer();
   if (!timer) {
@@ -282,14 +402,7 @@ static void prv_draw_detail_ring(GContext *ctx) {
     prv_draw_ring(ctx, 0, TRIG_MAX_ANGLE, RING_THICKNESS, drawing_data.accent_color);
     return;
   }
-  int64_t duration = countdown_timer_get_duration(timer);
-  int64_t value = prv_timer_done(timer) ? 0 : countdown_timer_get_current_time(timer);
-  int32_t angle = duration > 0 ? (int32_t)(TRIG_MAX_ANGLE * value / duration) : 0;
-  if (angle < 0) {
-    angle = 0;
-  } else if (angle > TRIG_MAX_ANGLE) {
-    angle = TRIG_MAX_ANGLE;
-  }
+  int32_t angle = prv_detail_ring_angle(timer, done, remaining);
   prv_draw_ring(ctx, 0, angle, RING_THICKNESS, drawing_data.accent_color);
 }
 
@@ -436,18 +549,17 @@ static void prv_draw_state_icon(GContext *ctx, GPoint center, CountdownTimer *ti
     graphics_fill_rect(ctx, GRect(center.x - 6, center.y - 7, 4, 14), 1, GCornersAll);
     graphics_fill_rect(ctx, GRect(center.x + 2, center.y - 7, 4, 14), 1, GCornersAll);
   } else {
-    GPoint points[3] = {GPoint(center.x - 5, center.y - 8), GPoint(center.x - 5, center.y + 8),
-                        GPoint(center.x + 9, center.y)};
-    GPathInfo info = {.num_points = 3, .points = points};
-    GPath *path = gpath_create(&info);
     graphics_context_set_fill_color(ctx, color);
-    gpath_draw_filled(ctx, path);
-    gpath_destroy(path);
+    if (prv_play_path) {
+      gpath_move_to(prv_play_path, center);
+      gpath_draw_filled(ctx, prv_play_path);
+    }
   }
 }
 
 // Draw one row of the timer list
-static void prv_draw_list_row(GContext *ctx, GRect rect, uint8_t item_index, bool selected) {
+static void prv_draw_list_row(GContext *ctx, GRect rect, uint8_t item_index, bool selected,
+                              int64_t now_ms) {
   GColor background = selected ? drawing_data.accent_color : drawing_data.dial_color;
   GColor foreground = selected ? GColorBlack : GColorWhite;
   GColor icon_color = selected ? GColorBlack : drawing_data.accent_color;
@@ -488,8 +600,10 @@ static void prv_draw_list_row(GContext *ctx, GRect rect, uint8_t item_index, boo
 
   // remaining time, or the original duration once the timer has stopped
   int64_t duration = countdown_timer_get_duration(timer);
-  bool done = prv_timer_done(timer);
-  int64_t remaining = done ? 0 : countdown_timer_get_current_time(timer);
+  bool paused = countdown_timer_get_paused(timer);
+  int64_t remaining = paused ? countdown_timer_get_current_time(timer)
+                             : countdown_timer_get_current_time_at(timer, now_ms);
+  bool done = countdown_timer_get_expired(timer) || (paused && remaining == 0);
   int64_t display_value = done ? duration : remaining;
   char buff[24];
   prv_format_value(buff, sizeof(buff), display_value);
@@ -521,15 +635,46 @@ static void prv_draw_list_row(GContext *ctx, GRect rect, uint8_t item_index, boo
 // Draw the timer list
 static void prv_render_list(GContext *ctx) {
   prv_draw_ring(ctx, 0, TRIG_MAX_ANGLE, RING_FRAME_THICKNESS, drawing_data.track_color);
+  int64_t now_ms = countdown_timer_get_epoch_ms();
   uint8_t selected = main_get_list_selected();
   uint8_t count = main_get_timer_count();
   if (selected > 0) {
-    prv_draw_list_row(ctx, prv_list_prev_rect(), selected - 1, false);
+    prv_draw_list_row(ctx, prv_list_prev_rect(), selected - 1, false, now_ms);
   }
   if (selected < count) {
-    prv_draw_list_row(ctx, prv_list_next_rect(), selected + 1, false);
+    prv_draw_list_row(ctx, prv_list_next_rect(), selected + 1, false, now_ms);
   }
-  prv_draw_list_row(ctx, prv_list_current_rect(), selected, true);
+  prv_draw_list_row(ctx, prv_list_current_rect(), selected, true, now_ms);
+}
+
+// Redraw only the visible rows that contain running timers
+static bool prv_try_incremental_list(GContext *ctx) {
+  uint8_t selected = main_get_list_selected();
+  uint8_t count = main_get_timer_count();
+  if (!prv_list_state.tracked || selected != prv_list_state.selected ||
+      count != prv_list_state.count) {
+    return false;
+  }
+  int64_t now_ms = countdown_timer_get_epoch_ms();
+  if (selected >= 2) {
+    CountdownTimer *timer = main_get_timer(selected - 2);
+    if (timer && !countdown_timer_get_paused(timer)) {
+      prv_draw_list_row(ctx, prv_list_prev_rect(), selected - 1, false, now_ms);
+    }
+  }
+  if (selected > 0) {
+    CountdownTimer *timer = main_get_timer(selected - 1);
+    if (timer && !countdown_timer_get_paused(timer)) {
+      prv_draw_list_row(ctx, prv_list_current_rect(), selected, true, now_ms);
+    }
+  }
+  if (selected < count) {
+    CountdownTimer *timer = main_get_timer(selected);
+    if (timer && !countdown_timer_get_paused(timer)) {
+      prv_draw_list_row(ctx, prv_list_next_rect(), selected + 1, false, now_ms);
+    }
+  }
+  return true;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -538,13 +683,37 @@ static void prv_render_list(GContext *ctx) {
 
 // Format a clock time without AM/PM so it can use the LECO numbers font
 static void prv_format_clock_at(time_t when, char *buff, size_t buff_size) {
-  struct tm tm = *localtime(&when);
   bool is_24h = clock_is_24h_style();
+  time_t minute = when / 60;
+  for (uint8_t ii = 0; ii < CLOCK_CACHE_SIZE; ii++) {
+    ClockCacheEntry *entry = &prv_clock_cache[ii];
+    if (entry->valid && entry->when == minute && entry->is_24h == is_24h) {
+      size_t length = strlen(entry->text);
+      if (length >= buff_size) {
+        length = buff_size - 1;
+      }
+      memcpy(buff, entry->text, length);
+      buff[length] = '\0';
+      return;
+    }
+  }
+  struct tm tm = *localtime(&when);
   strftime(buff, buff_size, is_24h ? "%H:%M" : "%I:%M", &tm);
   // 24h keeps the leading zero; 12h strips it
   if (!is_24h && buff[0] == '0') {
     memmove(buff, buff + 1, strlen(buff));
   }
+  ClockCacheEntry *entry = &prv_clock_cache[prv_clock_cache_next];
+  prv_clock_cache_next = (prv_clock_cache_next + 1) % CLOCK_CACHE_SIZE;
+  entry->when = minute;
+  entry->is_24h = is_24h;
+  entry->valid = true;
+  size_t length = strlen(buff);
+  if (length >= sizeof(entry->text)) {
+    length = sizeof(entry->text) - 1;
+  }
+  memcpy(entry->text, buff, length);
+  entry->text[length] = '\0';
 }
 
 // Draw a short label followed by a LECO time value
@@ -562,38 +731,57 @@ static void prv_draw_detail_label_time(GContext *ctx, const char *label, const c
   prv_draw_rect_text(ctx, time, drawing_data.footer_time_font, time_rect, GColorLightGray);
 }
 
-// Draw the detail UI
-static void prv_render_detail(GContext *ctx) {
+// Pick the largest font that fits the countdown
+static GFont prv_detail_countdown_font(const char *text) {
+  GFont font = drawing_data.detail_time_font;
+  if (prv_text_size(text, font).w > DETAIL_TIME_MAX_WIDTH) {
+    font = drawing_data.detail_time_font_small;
+  }
+  if (prv_text_size(text, font).w > DETAIL_TIME_MAX_WIDTH) {
+    font = drawing_data.detail_time_font_smaller;
+  }
+  return font;
+}
+
+// Draw the detail UI from scratch and remember the state for tick updates
+static void prv_render_detail_full(GContext *ctx) {
   CountdownTimer *timer = main_get_detail_timer();
   if (!timer) {
     prv_draw_centered_text(ctx, "NO TIMER", drawing_data.label_font, SCREEN_CENTER,
                            GColorLightGray);
     return;
   }
-  bool done = prv_timer_done(timer);
   bool paused = countdown_timer_get_paused(timer);
-  prv_draw_detail_ring(ctx);
+  int64_t remaining = paused ? countdown_timer_get_current_time(timer)
+                             : countdown_timer_get_current_time_at(
+                                   timer, countdown_timer_get_epoch_ms());
+  bool done = countdown_timer_get_expired(timer) || (paused && remaining == 0);
+  bool alarm = main_get_alarm_active();
+  bool delete_confirm = main_get_delete_confirm();
+  prv_draw_detail_ring(ctx, done, remaining);
 
   const char *header = done ? "TIME'S UP" : "TIMER";
   prv_draw_detail_text(ctx, header, drawing_data.label_font, DETAIL_HEADER_Y,
                        drawing_data.accent_color);
 
   char buff[24];
-  prv_format_value(buff, sizeof(buff), done ? 0 : countdown_timer_get_current_time(timer));
-  GFont countdown_font = drawing_data.detail_time_font;
-  if (prv_text_size(buff, countdown_font).w > DETAIL_TIME_MAX_WIDTH) {
-    countdown_font = drawing_data.detail_time_font_small;
-  }
-  if (prv_text_size(buff, countdown_font).w > DETAIL_TIME_MAX_WIDTH) {
-    countdown_font = drawing_data.detail_time_font_smaller;
-  }
-  prv_draw_detail_text(ctx, buff, countdown_font, DETAIL_TIME_Y, GColorWhite);
+  prv_format_value(buff, sizeof(buff), done ? 0 : remaining);
+  GFont countdown_font = prv_detail_countdown_font(buff);
+  GRect countdown_rect = prv_detail_text_rect(buff, countdown_font, DETAIL_TIME_Y);
+  graphics_context_set_text_color(ctx, GColorWhite);
+  graphics_draw_text(ctx, buff, countdown_font, countdown_rect, GTextOverflowModeFill,
+                     GTextAlignmentCenter, NULL);
 
   // current time of day below the countdown
+  time_t now = time(NULL);
   char clock_buff[16];
-  prv_format_clock_at(time(NULL), clock_buff, sizeof(clock_buff));
-  prv_draw_detail_text(ctx, clock_buff, drawing_data.clock_font, DETAIL_CLOCK_Y, GColorLightGray);
+  prv_format_clock_at(now, clock_buff, sizeof(clock_buff));
+  GRect clock_rect = prv_detail_text_rect(clock_buff, drawing_data.clock_font, DETAIL_CLOCK_Y);
+  graphics_context_set_text_color(ctx, GColorLightGray);
+  graphics_draw_text(ctx, clock_buff, drawing_data.clock_font, clock_rect, GTextOverflowModeFill,
+                     GTextAlignmentCenter, NULL);
 
+  char footer_time[16] = "";
   if (done) {
     char duration_buff[16];
     prv_format_value(duration_buff, sizeof(duration_buff), countdown_timer_get_duration(timer));
@@ -601,18 +789,17 @@ static void prv_render_detail(GContext *ctx) {
   } else if (paused) {
     prv_draw_detail_text(ctx, "PAUSED", drawing_data.label_font, DETAIL_FOOTER_Y, GColorLightGray);
   } else {
-    char end_clock[10];
-    time_t end_time = time(NULL) + countdown_timer_get_current_time(timer) / MSEC_IN_SEC;
-    prv_format_clock_at(end_time, end_clock, sizeof(end_clock));
-    prv_draw_detail_label_time(ctx, "ENDS", end_clock, DETAIL_FOOTER_Y);
+    time_t end_time = now + remaining / MSEC_IN_SEC;
+    prv_format_clock_at(end_time, footer_time, sizeof(footer_time));
+    prv_draw_detail_label_time(ctx, "ENDS", footer_time, DETAIL_FOOTER_Y);
   }
 
   const char *hint;
   GColor hint_color = drawing_data.track_color;
-  if (main_get_delete_confirm()) {
+  if (delete_confirm) {
     hint = "PRESS DELETE AGAIN";
     hint_color = GColorRed;
-  } else if (main_get_alarm_active()) {
+  } else if (alarm) {
     hint = "TAP TO STOP";
     hint_color = GColorLightGray;
   } else if (done) {
@@ -623,6 +810,99 @@ static void prv_render_detail(GContext *ctx) {
     hint = "TAP TO PAUSE";
   }
   prv_draw_detail_text(ctx, hint, drawing_data.label_font, DETAIL_HINT_Y, hint_color);
+
+  prv_detail_state.tracked = false;
+  if (!done && !paused && !alarm) {
+    prv_detail_state.tracked = true;
+    prv_detail_state.timer = timer;
+    prv_detail_state.duration = countdown_timer_get_duration(timer);
+    prv_detail_state.delete_confirm = delete_confirm;
+    prv_detail_state.ring_angle = prv_detail_ring_angle(timer, false, remaining);
+    snprintf(prv_detail_state.countdown, sizeof(prv_detail_state.countdown), "%s", buff);
+    prv_detail_state.countdown_font = countdown_font;
+    prv_detail_state.countdown_rect = countdown_rect;
+    snprintf(prv_detail_state.clock, sizeof(prv_detail_state.clock), "%s", clock_buff);
+    prv_detail_state.clock_rect = clock_rect;
+    snprintf(prv_detail_state.footer_time, sizeof(prv_detail_state.footer_time), "%s",
+             footer_time);
+  }
+}
+
+// Patch only the changing pixels of a running detail screen
+static bool prv_try_incremental_detail(GContext *ctx) {
+  CountdownTimer *timer = main_get_detail_timer();
+  if (!timer || !prv_detail_state.tracked || timer != prv_detail_state.timer) {
+    return false;
+  }
+  if (main_get_alarm_active() || main_get_delete_confirm() != prv_detail_state.delete_confirm) {
+    return false;
+  }
+  if (countdown_timer_get_paused(timer)) {
+    return false;
+  }
+  int64_t duration = countdown_timer_get_duration(timer);
+  if (duration != prv_detail_state.duration) {
+    return false;
+  }
+  int64_t remaining = countdown_timer_get_current_time_at(timer, countdown_timer_get_epoch_ms());
+  if (countdown_timer_get_expired(timer) || remaining == 0) {
+    return false;
+  }
+  time_t now = time(NULL);
+  char footer_time[16];
+  prv_format_clock_at(now + remaining / MSEC_IN_SEC, footer_time, sizeof(footer_time));
+  if (strcmp(footer_time, prv_detail_state.footer_time) != 0) {
+    return false;
+  }
+
+  // Move the progress arc edge to the new angle
+  int32_t angle = prv_detail_ring_angle(timer, false, remaining);
+  if (angle < prv_detail_state.ring_angle) {
+    int32_t overlap = DEG_TO_TRIGANGLE(2);
+    int32_t track_end = prv_detail_state.ring_angle + overlap;
+    if (track_end > TRIG_MAX_ANGLE) {
+      track_end = TRIG_MAX_ANGLE;
+    }
+    prv_draw_ring(ctx, angle, track_end, RING_THICKNESS, drawing_data.track_color);
+  } else if (angle > prv_detail_state.ring_angle) {
+    prv_draw_ring(ctx, prv_detail_state.ring_angle, angle, RING_THICKNESS,
+                  drawing_data.accent_color);
+  }
+  prv_detail_state.ring_angle = angle;
+
+  // Redraw the countdown only if its text or font changed
+  char buff[24];
+  prv_format_value(buff, sizeof(buff), remaining);
+  GFont countdown_font = prv_detail_countdown_font(buff);
+  if (countdown_font != prv_detail_state.countdown_font ||
+      strcmp(buff, prv_detail_state.countdown) != 0) {
+    GRect rect = prv_detail_text_rect(buff, countdown_font, DETAIL_TIME_Y);
+    graphics_context_set_fill_color(ctx, GColorBlack);
+    graphics_fill_rect(ctx, prv_detail_state.countdown_rect, 0, GCornerNone);
+    graphics_fill_rect(ctx, rect, 0, GCornerNone);
+    graphics_context_set_text_color(ctx, GColorWhite);
+    graphics_draw_text(ctx, buff, countdown_font, rect, GTextOverflowModeFill,
+                       GTextAlignmentCenter, NULL);
+    snprintf(prv_detail_state.countdown, sizeof(prv_detail_state.countdown), "%s", buff);
+    prv_detail_state.countdown_font = countdown_font;
+    prv_detail_state.countdown_rect = rect;
+  }
+
+  // Redraw the clock only when its minute changes
+  char clock_buff[16];
+  prv_format_clock_at(now, clock_buff, sizeof(clock_buff));
+  if (strcmp(clock_buff, prv_detail_state.clock) != 0) {
+    GRect rect = prv_detail_text_rect(clock_buff, drawing_data.clock_font, DETAIL_CLOCK_Y);
+    graphics_context_set_fill_color(ctx, GColorBlack);
+    graphics_fill_rect(ctx, prv_detail_state.clock_rect, 0, GCornerNone);
+    graphics_fill_rect(ctx, rect, 0, GCornerNone);
+    graphics_context_set_text_color(ctx, GColorLightGray);
+    graphics_draw_text(ctx, clock_buff, drawing_data.clock_font, rect, GTextOverflowModeFill,
+                       GTextAlignmentCenter, NULL);
+    snprintf(prv_detail_state.clock, sizeof(prv_detail_state.clock), "%s", clock_buff);
+    prv_detail_state.clock_rect = rect;
+  }
+  return true;
 }
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -722,15 +1002,32 @@ int8_t drawing_hit_test(GPoint point) {
 
 // Render everything to the screen
 void drawing_render(Layer *layer, GContext *ctx) {
+  PrvPendingMode mode = prv_pending_mode;
+  prv_pending_mode = PrvPendingNone;
+  bool tick = (mode == PrvPendingTick);
+  Screen screen = main_get_screen();
+  if (screen == ScreenList && tick && prv_try_incremental_list(ctx)) {
+    return;
+  }
+  if (screen == ScreenDetail && tick && prv_try_incremental_detail(ctx)) {
+    return;
+  }
+
+  // Full redraw: the window is transparent, so paint the black background here
   GRect bounds = layer_get_bounds(layer);
   graphics_context_set_fill_color(ctx, GColorBlack);
   graphics_fill_rect(ctx, bounds, 0, GCornerNone);
-  switch (main_get_screen()) {
+  prv_detail_state.tracked = false;
+  prv_list_state.tracked = false;
+  switch (screen) {
   case ScreenList:
+    prv_list_state.tracked = true;
+    prv_list_state.selected = main_get_list_selected();
+    prv_list_state.count = main_get_timer_count();
     prv_render_list(ctx);
     break;
   case ScreenDetail:
-    prv_render_detail(ctx);
+    prv_render_detail_full(ctx);
     break;
   case ScreenEdit:
     prv_render_edit(ctx);
@@ -738,8 +1035,19 @@ void drawing_render(Layer *layer, GContext *ctx) {
   }
 }
 
-// Mark the layer dirty to force a refresh
+// Mark the layer dirty to force a full refresh
 void drawing_update(void) {
+  prv_pending_mode = PrvPendingFull;
+  if (drawing_data.layer) {
+    layer_mark_dirty(drawing_data.layer);
+  }
+}
+
+// Mark the layer dirty to update only what changes on a countdown tick
+void drawing_update_tick(void) {
+  if (prv_pending_mode != PrvPendingFull) {
+    prv_pending_mode = PrvPendingTick;
+  }
   if (drawing_data.layer) {
     layer_mark_dirty(drawing_data.layer);
   }
@@ -748,6 +1056,7 @@ void drawing_update(void) {
 // Initialize the singleton drawing data
 void drawing_initialize(Layer *layer) {
   drawing_data.layer = layer;
+  prv_play_path = gpath_create(&prv_play_path_info);
   drawing_data.field_font = fonts_get_system_font(FONT_KEY_LECO_26_BOLD_NUMBERS_AM_PM);
   drawing_data.number_font = fonts_get_system_font(FONT_KEY_LECO_36_BOLD_NUMBERS);
   drawing_data.label_font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
@@ -766,4 +1075,9 @@ void drawing_initialize(Layer *layer) {
 }
 
 // Destroy the singleton drawing data
-void drawing_terminate(void) {}
+void drawing_terminate(void) {
+  if (prv_play_path) {
+    gpath_destroy(prv_play_path);
+    prv_play_path = NULL;
+  }
+}
