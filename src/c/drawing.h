@@ -47,8 +47,11 @@ int8_t drawing_hit_test(GPoint point);
 //! @param ctx The layer's drawing context
 void drawing_render(Layer *layer, GContext *ctx);
 
-//! Mark the layer dirty to force a refresh
+//! Mark the layer dirty to force a full refresh
 void drawing_update(void);
+
+//! Mark the layer dirty to update only what changes on a countdown tick
+void drawing_update_tick(void);
 
 //! Initialize the singleton drawing data
 //! @param layer The layer which the drawing code can force to refresh

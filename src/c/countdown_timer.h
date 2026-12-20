@@ -148,6 +148,15 @@ CountdownTimer *countdown_timer_check_ended(CountdownTimer **timer_array,
                                             uint8_t timer_array_count);
 
 /*
+ * Function:    countdown_timer_check_ended_at
+ * -------------------------------------------
+ * checks timers for expiry using a caller supplied current epoch time in ms
+ */
+
+CountdownTimer *countdown_timer_check_ended_at(CountdownTimer **timer_array,
+                                               uint8_t timer_array_count, int64_t now_ms);
+
+/*
  * Function:    countdown_timer_list_add
  * -------------------------------------
  * adds an existing CountdownTimer to an array of timers
@@ -259,6 +268,14 @@ bool countdown_timer_get_paused(CountdownTimer *countdown_timer);
  */
 
 int64_t countdown_timer_get_current_time(CountdownTimer *countdown_timer);
+
+/*
+ * Function:    countdown_timer_get_current_time_at
+ * -----------------------------------------------
+ * gets the remaining time using a caller supplied current epoch time in ms
+ */
+
+int64_t countdown_timer_get_current_time_at(CountdownTimer *countdown_timer, int64_t now_ms);
 
 /*
  * Function:    countdown_timer_get_duration

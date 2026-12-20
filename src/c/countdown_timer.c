@@ -170,11 +170,11 @@ void countdown_timer_update(CountdownTimer *countdown_timer, int64_t duration,
  * ended also resets those timers that have ended
  */
 
-CountdownTimer *countdown_timer_check_ended(CountdownTimer **timer_array,
-                                            uint8_t timer_array_count) {
+CountdownTimer *countdown_timer_check_ended_at(CountdownTimer **timer_array,
+                                               uint8_t timer_array_count, int64_t now_ms) {
   // get current time
   CountdownTimer *return_timer = NULL;
-  int64_t now = countdown_timer_get_epoch_ms();
+  int64_t now = now_ms;
   // loop over timers
   for (uint8_t ii = 0; ii < timer_array_count; ii++) {
     // check if expired and not paused
@@ -188,6 +188,12 @@ CountdownTimer *countdown_timer_check_ended(CountdownTimer **timer_array,
     }
   }
   return return_timer;
+}
+
+CountdownTimer *countdown_timer_check_ended(CountdownTimer **timer_array,
+                                            uint8_t timer_array_count) {
+  return countdown_timer_check_ended_at(timer_array, timer_array_count,
+                                        countdown_timer_get_epoch_ms());
 }
 
 /*
@@ -375,7 +381,7 @@ bool countdown_timer_get_paused(CountdownTimer *countdown_timer) { return countd
  * gets the current remaining time of the CountdownTimer in milliseconds
  */
 
-int64_t countdown_timer_get_current_time(CountdownTimer *countdown_timer) {
+int64_t countdown_timer_get_current_time_at(CountdownTimer *countdown_timer, int64_t now_ms) {
   if (countdown_timer->start_ms == COUNTDOWN_TIMER_EXPIRED) {
     return 0;
   }
@@ -384,7 +390,7 @@ int64_t countdown_timer_get_current_time(CountdownTimer *countdown_timer) {
   if (countdown_timer->paused) {
     current_time += countdown_timer->start_ms;
   } else {
-    current_time -= countdown_timer_get_epoch_ms() - countdown_timer->start_ms;
+    current_time -= now_ms - countdown_timer->start_ms;
   }
 
   if (current_time < 0) {
@@ -393,6 +399,16 @@ int64_t countdown_timer_get_current_time(CountdownTimer *countdown_timer) {
     current_time = countdown_timer->duration_ms;
   }
   return current_time;
+}
+
+int64_t countdown_timer_get_current_time(CountdownTimer *countdown_timer) {
+  if (countdown_timer->start_ms == COUNTDOWN_TIMER_EXPIRED) {
+    return 0;
+  }
+  if (countdown_timer->paused) {
+    return countdown_timer_get_current_time_at(countdown_timer, 0);
+  }
+  return countdown_timer_get_current_time_at(countdown_timer, countdown_timer_get_epoch_ms());
 }
 
 /*
