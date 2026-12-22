@@ -12,6 +12,11 @@ list of every timer that is running or paused.
 | :--------------------------------------------------------: | :--------------------------------------------------------: |
 | ![Timer list](assets/screenshots/timer_list.png)           | ![Completed timer](assets/screenshots/completed_timer.png) |
 
+## Install
+
+* [Pebble Official Appstore](https://apps.repebble.com/6b1d3c66460715000af3ad7e)
+* [Rebble Appstore](https://apps.rebble.io/en_US/application/6b1d3c66460715000af3ad7e)
+
 ## Using multiple timers
 
 The app opens on the timer list when there are timers, or straight into the dial when there are none.
